@@ -40,6 +40,71 @@ char CAPSLIB_PATH[RETRO_PATH_MAX];
 #define CAPSLIB_NAME    "capsimg.so"
 #endif
 
+#if defined(__LIBRETRO__) && defined(__ANDROID__)
+#include <dlfcn.h>
+#include <stdio.h>
+
+/* Android mounts shared storage noexec, so a capsimg.so in a system directory
+ * there cannot be mapped. The core itself was loaded from somewhere it could
+ * be: copy the library next to it and load the copy. Returns the handle, or
+ * NULL with the reason logged. */
+static UAE_DLHANDLE capslib_load_beside_core(const char *src)
+{
+    Dl_info info;
+    char dst[RETRO_PATH_MAX];
+    char tmp[RETRO_PATH_MAX];
+    char *slash;
+    FILE *in, *out;
+    char buf[65536];
+    size_t n;
+    bool ok = true;
+
+    if (!dladdr((void *)&capslib_load_beside_core, &info) || !info.dli_fname)
+    {
+        log_cb(RETRO_LOG_WARN, "CAPS library: cannot tell where this core was loaded from.\n");
+        return NULL;
+    }
+    snprintf(dst, sizeof(dst), "%s", info.dli_fname);
+    slash = strrchr(dst, '/');
+    if (!slash)
+        return NULL;
+    snprintf(slash + 1, sizeof(dst) - (slash + 1 - dst), "%s", CAPSLIB_NAME);
+    /* Written aside and renamed over: another instance in this process may
+     * have the previous copy mapped, and truncating a mapped library kills it */
+    snprintf(tmp, sizeof(tmp), "%s.%p.tmp", dst, (void *)&capslib_load_beside_core);
+
+    in = fopen(src, "rb");
+    if (!in)
+        return NULL;
+    out = fopen(tmp, "wb");
+    if (!out)
+    {
+        fclose(in);
+        log_cb(RETRO_LOG_WARN, "CAPS library: cannot write '%s'.\n", tmp);
+        return NULL;
+    }
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+        if (fwrite(buf, 1, n, out) != n)
+        {
+            ok = false;
+            break;
+        }
+    fclose(in);
+    if (fclose(out) != 0)
+        ok = false;
+    if (ok && rename(tmp, dst) != 0)
+        ok = false;
+    if (!ok)
+    {
+        log_cb(RETRO_LOG_WARN, "CAPS library: copying to '%s' failed.\n", dst);
+        remove(tmp);
+        return NULL;
+    }
+    log_cb(RETRO_LOG_WARN, "CAPS library copied beside the core: '%s'.\n", dst);
+    return uae_dlopen(dst);
+}
+#endif
+
 /*
  * Repository for function pointers to the CAPSLib routines
  * which gets filled when we link at run-time
@@ -76,13 +141,16 @@ static int load_capslib (void)
 #ifdef __ANDROID__
     /* The system directory first, as on every other platform: a frontend that
      * is not RetroArch keeps its firmware there, and has no RetroArch cores
-     * directory. A file there that will not load (a storage mounted noexec)
-     * falls back to RetroArch's directories, as before. */
+     * directory. A file there that will not load (shared storage is mounted
+     * noexec) is copied beside the core and loaded from there; failing that,
+     * RetroArch's directories follow, as before. */
     snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", retro_system_directory, DIR_SEP_CHR, CAPSLIB_NAME);
     if (path_is_valid(CAPSLIB_PATH))
     {
         if ((capslib.handle = uae_dlopen(CAPSLIB_PATH)))
             log_cb(RETRO_LOG_WARN, "CAPS library loaded from the system directory: '%s'.\n", CAPSLIB_PATH);
+        else if ((capslib.handle = capslib_load_beside_core(CAPSLIB_PATH)))
+            log_cb(RETRO_LOG_WARN, "CAPS library loaded from a copy of '%s'.\n", CAPSLIB_PATH);
         else
             log_cb(RETRO_LOG_WARN, "CAPS library '%s' did not load: trying RetroArch's cores directories.\n", CAPSLIB_PATH);
     }
