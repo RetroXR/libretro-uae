@@ -74,22 +74,37 @@ static int load_capslib (void)
 
 #ifdef __LIBRETRO__
 #ifdef __ANDROID__
-    snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch/cores", DIR_SEP_CHR, CAPSLIB_NAME);
-    if (!path_is_valid(CAPSLIB_PATH))
-        snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch.aarch64/cores", DIR_SEP_CHR, CAPSLIB_NAME);
-    if (!path_is_valid(CAPSLIB_PATH))
-        snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch.ra32/cores", DIR_SEP_CHR, CAPSLIB_NAME);
+    /* The system directory first, as on every other platform: a frontend that
+     * is not RetroArch keeps its firmware there, and has no RetroArch cores
+     * directory. A file there that will not load (a storage mounted noexec)
+     * falls back to RetroArch's directories, as before. */
+    snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", retro_system_directory, DIR_SEP_CHR, CAPSLIB_NAME);
+    if (path_is_valid(CAPSLIB_PATH))
+    {
+        if ((capslib.handle = uae_dlopen(CAPSLIB_PATH)))
+            log_cb(RETRO_LOG_WARN, "CAPS library loaded from the system directory: '%s'.\n", CAPSLIB_PATH);
+        else
+            log_cb(RETRO_LOG_WARN, "CAPS library '%s' did not load: trying RetroArch's cores directories.\n", CAPSLIB_PATH);
+    }
+    if (!capslib.handle)
+    {
+        snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch/cores", DIR_SEP_CHR, CAPSLIB_NAME);
+        if (!path_is_valid(CAPSLIB_PATH))
+            snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch.aarch64/cores", DIR_SEP_CHR, CAPSLIB_NAME);
+        if (!path_is_valid(CAPSLIB_PATH))
+            snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", "/data/user/0/com.retroarch.ra32/cores", DIR_SEP_CHR, CAPSLIB_NAME);
+    }
 #else
     snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s%c%s", retro_system_directory, DIR_SEP_CHR, CAPSLIB_NAME);
 #endif
-    if (!path_is_valid(CAPSLIB_PATH))
+    if (!capslib.handle && !path_is_valid(CAPSLIB_PATH))
         snprintf(CAPSLIB_PATH, RETRO_PATH_MAX, "%s", CAPSLIB_NAME);
-    if (!path_is_valid(CAPSLIB_PATH))
+    if (!capslib.handle && !path_is_valid(CAPSLIB_PATH))
     {
         snprintf(retro_message_msg, sizeof(retro_message_msg), "CAPS library '%s' not found!", CAPSLIB_NAME);
         retro_message = true;
     }
-    if ((capslib.handle = uae_dlopen(CAPSLIB_PATH))) {
+    if (capslib.handle || (capslib.handle = uae_dlopen(CAPSLIB_PATH))) {
 #else
     if ((capslib.handle = uae_dlopen(CAPSLIB_NAME))) {
 #endif
