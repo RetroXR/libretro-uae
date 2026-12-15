@@ -205,11 +205,17 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
       dc_remove_file(dc, index);
    else
    {
+      /* Per-drive disk control replaces one floppy entry, whose drive the
+       * caller swaps: every other drive keeps its disk, and no entry moves */
+      bool keep_drives = dc_per_drive()
+            && dc_get_image_type(filename) == DC_IMAGE_TYPE_FLOPPY;
+
       dc->replace = false;
 
       /* Eject all floppy drives */
-      for (unsigned i = 0; i < 4; i++)
-         changed_prefs.floppyslots[i].df[0] = 0;
+      if (!keep_drives)
+         for (unsigned i = 0; i < 4; i++)
+            changed_prefs.floppyslots[i].df[0] = 0;
 
       char full_path_replace[RETRO_PATH_MAX] = {0};
       strlcpy(full_path_replace, (char*)filename, sizeof(full_path_replace));
@@ -369,6 +375,9 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
                }
             }
          }
+
+         /* Which entry is which drive, for per-drive disk control */
+         dc_map_drives(strstr(full_path_replace, "(MD)") != NULL || opt_floppy_multidrive, false);
       }
       /* Single append */
       else
@@ -384,6 +393,14 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
                continue;
             if (!strcmp(dc->files[i], full_path_replace))
             {
+               /* Removing this entry would move every later one to the
+                * drive before it: per drive, the duplicate is kept */
+               if (keep_drives)
+               {
+                  log_cb(RETRO_LOG_WARN, "Disk control: \"%s\" is entry %u too; entry %d keeps it as well.\n",
+                        full_path_replace, i, index);
+                  break;
+               }
                dc_remove_file(dc, index);
                return true;
             }

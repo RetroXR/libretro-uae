@@ -117,6 +117,7 @@ static char opt_video_resolution_auto = RESOLUTION_AUTO_NONE;
 static bool opt_video_vresolution_auto = false;
 bool opt_floppy_sound_empty_mute = false;
 bool opt_floppy_multidrive = false;
+bool opt_floppy_multidrive_dc = false;
 bool opt_floppy_write_redirect = false;
 uint8_t opt_autoloadfastforward = 0;
 uint8_t opt_use_whdload = 1;
@@ -1198,6 +1199,20 @@ static void retro_set_core_options()
             { NULL, NULL },
          },
          "enabled"
+      },
+      {
+         "puae_floppy_multidrive_dc",
+         "Media > Floppy MultiDrive Disk Control",
+         "Floppy MultiDrive Disk Control",
+         "With a MultiDrive list, disk control acts on one drive per list entry: entry 1 is DF0:, entry 2 DF1:, up to DF3:. Ejecting, inserting or replacing an entry touches its own drive and leaves the others alone. 'disabled' swaps every entry into DF0:.",
+         NULL,
+         "media",
+         {
+            { "disabled", NULL },
+            { "drive per index", "Drive per Index" },
+            { NULL, NULL },
+         },
+         "disabled"
       },
       {
          "puae_floppy_write_protection",
@@ -4115,6 +4130,16 @@ static void update_variables(void)
       else                                opt_floppy_multidrive = true;
    }
 
+   GET_VAR("floppy_multidrive_dc")
+   {
+      bool was = opt_floppy_multidrive_dc;
+      opt_floppy_multidrive_dc = !strcmp(var.value, "drive per index");
+      if (was != opt_floppy_multidrive_dc)
+         log_cb(RETRO_LOG_WARN, "Disk control: %s.\n", opt_floppy_multidrive_dc
+               ? "drive per index on a MultiDrive list (entry N is DFN:)"
+               : "every entry swaps into DF0:");
+   }
+
    GET_VAR("floppy_write_protection")
    {
       int val = 0;
@@ -4869,9 +4894,241 @@ static void update_variables(void)
 }
 
 /*****************************************************************************/
+/* Disk Control, one drive per list entry (puae_floppy_multidrive_dc)
+ *
+ * A MultiDrive list puts entry N in drive DFN: at load. Upstream's disk control
+ * still acts on DF0: alone, so a frontend could not change the disk in DF1:
+ * without emptying every drive. With the option on, while the content is a
+ * MultiDrive list ("(MD)" in its path, or puae_floppy_multidrive on), the image
+ * index IS the drive, and a frontend needs no new API:
+ *
+ *   set_eject_state on index N      takes DFN:'s disk out, or puts entry N in
+ *   set_image_index(N)              selects DFN: (get_eject_state is its tray)
+ *   replace_image_index(N, path)    puts path in DFN: at once, unless DFN: is the
+ *                                   selected drive with its tray open, when it
+ *                                   waits for the insert as upstream's does
+ *   replace_image_index(N, NULL/"") empties DFN: and keeps the entry, so no
+ *                                   other entry changes drive
+ *
+ * An entry with no drive of its own (past DF3:, or not a floppy image) keeps
+ * upstream behaviour. Every operation logs at WARN, the drive it touched. */
+static int8_t dc_entry_drive[DC_MAX_SIZE + 1]; /* drive + 1, 0 = none */
+static bool dc_drive_empty[MAX_FLOPPY_DRIVES] = { true, true, true, true };
+
+bool dc_per_drive(void)
+{
+   return opt_floppy_multidrive_dc && dc
+       && (opt_floppy_multidrive || strstr(full_path, "(MD)") != NULL);
+}
+
+/* What the MultiDrive load did: entry 0 in DF0:, then each further floppy
+ * entry that is not the save disk in the next drive. `inserted` says whether
+ * DF0: was filled (load) or waits for the frontend's insert (a list replaced
+ * at runtime, which empties DF0: and fills DF1: on). */
+void dc_map_drives(bool multidrive, bool inserted)
+{
+   unsigned i;
+   int8_t floppy = 1;
+
+   for (i = 0; i < DC_MAX_SIZE + 1; i++)
+      dc_entry_drive[i] = 0;
+   for (i = 0; i < MAX_FLOPPY_DRIVES; i++)
+      dc_drive_empty[i] = true;
+   if (!dc || !dc->count || dc->types[0] != DC_IMAGE_TYPE_FLOPPY)
+      return;
+
+   dc_entry_drive[0] = 1;
+   dc_drive_empty[0] = !inserted;
+   if (!multidrive)
+      return;
+   for (i = 1; i < dc->count && floppy < MAX_FLOPPY_DRIVES; i++)
+   {
+      if (dc->labels[i] && strstr(dc->labels[i], M3U_SAVEDISK_LABEL))
+         continue;
+      if (dc->types[i] != DC_IMAGE_TYPE_FLOPPY)
+         continue;
+      dc_entry_drive[i] = floppy + 1;
+      dc_drive_empty[floppy] = false;
+      floppy++;
+   }
+}
+
+/* The drive entry `index` is. `claim` gives an entry with none the drive of
+ * its own number when no other entry holds it (an entry appended after load). */
+static int dc_drive_of(unsigned index, bool claim)
+{
+   unsigned i;
+
+   if (index >= DC_MAX_SIZE + 1)
+      return -1;
+   if (dc_entry_drive[index])
+      return dc_entry_drive[index] - 1;
+   if (!claim || index >= MAX_FLOPPY_DRIVES)
+      return -1;
+   for (i = 0; i < DC_MAX_SIZE + 1; i++)
+      if (dc_entry_drive[i] == (int8_t)(index + 1))
+         return -1;
+   dc_entry_drive[index] = index + 1;
+   log_cb(RETRO_LOG_WARN, "Disk control: entry %u takes drive DF%u:.\n", index, index);
+   return index;
+}
+
+static void dc_drive_out(int drive)
+{
+   floppy_close_redirect(drive);
+   changed_prefs.floppyslots[drive].df[0] = 0;
+   disk_eject(drive);
+   dc_drive_empty[drive] = true;
+}
+
+static void dc_drive_in(int drive, const char *path)
+{
+   int i;
+
+   /* An image can be in one drive at a time: take it out of any other first,
+    * as upstream does from DF1:-DF3: when it inserts in DF0:. */
+   for (i = 0; i < MAX_FLOPPY_DRIVES; i++)
+   {
+      if (i == drive)
+         continue;
+      if (!strcmp(currprefs.floppyslots[i].df, path) || !strcmp(changed_prefs.floppyslots[i].df, path))
+      {
+         log_cb(RETRO_LOG_WARN, "Disk control: \"%s\" leaves DF%d: for DF%d:.\n", path, i, drive);
+         dc_drive_out(i);
+      }
+   }
+
+   strlcpy(changed_prefs.floppyslots[drive].df, path, sizeof(changed_prefs.floppyslots[drive].df));
+   /* Only DF0: is enabled by default: a drive filled after load is turned on */
+   if (changed_prefs.floppyslots[drive].dfxtype < 0)
+      changed_prefs.floppyslots[drive].dfxtype = 0; /* DRV_35_DD */
+   floppy_open_redirect(drive);
+   DISK_reinsert(drive);
+   dc_drive_empty[drive] = false;
+}
+
+static bool dc_drive_set_ejected(int drive, bool ejected)
+{
+   unsigned index = dc->index;
+
+   dc->eject_state = ejected;
+   if (ejected)
+   {
+      if (dc_drive_empty[drive])
+      {
+         log_cb(RETRO_LOG_WARN, "Disk control: eject on entry %u: DF%d: is already empty.\n", index, drive);
+         return true;
+      }
+      dc_drive_out(drive);
+      display_current_image("", false);
+      log_cb(RETRO_LOG_WARN, "Disk control: eject on entry %u: DF%d: emptied, other drives untouched.\n", index, drive);
+      return true;
+   }
+
+   if (!dc->files[index] || !path_is_valid(dc->files[index]))
+   {
+      dc->eject_state = dc_drive_empty[drive];
+      log_cb(RETRO_LOG_WARN, "Disk control: insert on entry %u: no image (\"%s\"), DF%d: unchanged.\n",
+            index, dc->files[index] ? dc->files[index] : "", drive);
+      return false;
+   }
+   if (!dc_drive_empty[drive] && !strcmp(changed_prefs.floppyslots[drive].df, dc->files[index]))
+   {
+      log_cb(RETRO_LOG_WARN, "Disk control: insert on entry %u: DF%d: already holds \"%s\".\n",
+            index, drive, dc->files[index]);
+      return true;
+   }
+   if (!dc_drive_empty[drive])
+      dc_drive_out(drive);
+   dc_drive_in(drive, dc->files[index]);
+   display_current_image(dc->labels[index], true);
+   log_cb(RETRO_LOG_WARN, "Disk control: insert on entry %u: DF%d: <- \"%s\".\n", index, drive, dc->files[index]);
+   return true;
+}
+
+static bool dc_drive_replace(unsigned index, const char *path)
+{
+   int drive;
+   bool waits;
+
+   if (string_is_empty(path))
+   {
+      drive = dc_drive_of(index, false);
+      if (drive < 0)
+         return false;
+      if (!dc_drive_empty[drive])
+         dc_drive_out(drive);
+      free(dc->files[index]);
+      dc->files[index]  = NULL;
+      free(dc->labels[index]);
+      dc->labels[index] = NULL;
+      dc->types[index]  = DC_IMAGE_TYPE_NONE;
+      if (index == (unsigned)dc->index)
+         dc->eject_state = true;
+      log_cb(RETRO_LOG_WARN, "Disk control: entry %u emptied: DF%d: has no disk, the entry is kept.\n", index, drive);
+      return true;
+   }
+
+   if (dc_get_image_type(path) != DC_IMAGE_TYPE_FLOPPY)
+      return false;
+   drive = dc_drive_of(index, true);
+   if (drive < 0)
+      return false;
+
+   dc_replace_file(dc, index, path);
+   if (!dc->files[index])
+   {
+      log_cb(RETRO_LOG_WARN, "Disk control: replace entry %u with \"%s\" failed, DF%d: unchanged.\n", index, path, drive);
+      return true;
+   }
+
+   /* The selected drive with its tray open waits for the insert, as a
+    * replace does upstream. Any other drive takes the disk now: a frontend
+    * cannot close a drive it has not selected. */
+   waits = index == (unsigned)dc->index && dc->eject_state;
+   if (waits)
+   {
+      log_cb(RETRO_LOG_WARN, "Disk control: entry %u is \"%s\"; DF%d: is open and takes it on insert.\n",
+            index, dc->files[index], drive);
+      return true;
+   }
+   if (!dc_drive_empty[drive])
+      dc_drive_out(drive);
+   dc_drive_in(drive, dc->files[index]);
+   if (index == (unsigned)dc->index)
+      dc->eject_state = false;
+   log_cb(RETRO_LOG_WARN, "Disk control: replace entry %u: DF%d: <- \"%s\", other drives untouched.\n",
+         index, drive, dc->files[index]);
+   return true;
+}
+
+#ifdef RETROXR_TEST_HOOKS
+/* For the fork's disk control harness: drive `drive` as the emulation has it
+ * (what = 0, currprefs), as it is asked to be (1, changed_prefs, applied at the
+ * next vsync), and whether a disk is in it mechanically (2: "in" or ""). */
+RETRO_API const char *retro_retroxr_test_drive(int drive, int what)
+{
+   if (drive < 0 || drive >= MAX_FLOPPY_DRIVES)
+      return "";
+   if (what == 2)
+      return disk_empty(drive) ? "" : "in";
+   return what ? changed_prefs.floppyslots[drive].df : currprefs.floppyslots[drive].df;
+}
+#endif
+
+/*****************************************************************************/
 /* Disk Control */
 bool retro_disk_set_eject_state(bool ejected)
 {
+   if (dc && dc_per_drive())
+   {
+      int drive = dc_drive_of(dc->index, false);
+      if (drive >= 0)
+         return dc_drive_set_ejected(drive, ejected);
+      log_cb(RETRO_LOG_WARN, "Disk control: entry %d has no drive of its own: %s DF0:.\n",
+            dc->index, ejected ? "eject on" : "insert in");
+   }
+
    if (dc)
    {
       if (dc->eject_state == ejected)
@@ -4944,6 +5201,13 @@ bool retro_disk_set_eject_state(bool ejected)
 
 static bool retro_disk_get_eject_state(void)
 {
+   if (dc && dc_per_drive())
+   {
+      int drive = dc_drive_of(dc->index, false);
+      if (drive >= 0)
+         return dc_drive_empty[drive];
+   }
+
    if (dc)
       return dc->eject_state;
 
@@ -4969,6 +5233,19 @@ bool retro_disk_set_image_index(unsigned index)
       {
          dc->replace = false;
          index = 0;
+      }
+
+      if (dc_per_drive() && index < dc->count)
+      {
+         int drive = dc_drive_of(index, false);
+         if (drive >= 0)
+         {
+            dc->index       = index;
+            dc->eject_state = dc_drive_empty[drive];
+            log_cb(RETRO_LOG_WARN, "Disk control: entry %u selected: drive DF%d: (%s).\n",
+                  index, drive, dc_drive_empty[drive] ? "empty" : changed_prefs.floppyslots[drive].df);
+            return true;
+         }
       }
 
       if (index < dc->count && dc->files[index])
@@ -5006,6 +5283,14 @@ static unsigned retro_disk_get_num_images(void)
 
 static bool retro_disk_replace_image_index(unsigned index, const struct retro_game_info *info)
 {
+   if (dc && dc_per_drive() && index < dc->count)
+   {
+      if (dc_drive_replace(index, info ? info->path : NULL))
+         return true;
+      log_cb(RETRO_LOG_WARN, "Disk control: replace entry %u with \"%s\": no drive of its own, as upstream.\n",
+            index, (info && info->path) ? info->path : "");
+   }
+
    if (dc)
    {
       if (info != NULL)
@@ -5024,6 +5309,7 @@ static bool retro_disk_add_image_index(void)
    {
       if (dc->count <= DC_MAX_SIZE)
       {
+         dc_entry_drive[dc->count] = 0;
          dc->files[dc->count]  = NULL;
          dc->labels[dc->count] = NULL;
          dc->types[dc->count]  = DC_IMAGE_TYPE_NONE;
@@ -6711,6 +6997,9 @@ static bool retro_create_config(void)
                dc_add_file(dc, full_path, hd_image_label);
             }
 
+            /* Which entry is which drive, for per-drive disk control */
+            dc_map_drives(strstr(full_path, "(MD)") != NULL || opt_floppy_multidrive, true);
+
             /* Init only existing disks */
             if (dc->count)
             {
@@ -6997,6 +7286,9 @@ static bool retro_create_config(void)
                dc_reset(dc);
                dc_add_file(dc, full_path, disk_image_label);
             }
+
+            /* Which entry is which drive, for per-drive disk control */
+            dc_map_drives(strstr(full_path, "(MD)") != NULL || opt_floppy_multidrive, true);
 
             /* Init only existing disks */
             if (dc->count)

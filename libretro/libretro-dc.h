@@ -65,6 +65,9 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename);
 bool dc_remove_file(dc_storage* dc, int index);
 enum dc_image_type dc_get_image_type(const char* filename);
 bool dc_save_disk_toggle(dc_storage* dc, bool file_check, bool select);
+/* Per-drive disk control (libretro-core.c, puae_floppy_multidrive_dc) */
+bool dc_per_drive(void);
+void dc_map_drives(bool multidrive, bool inserted);
 void dc_save_disk_compress(dc_storage* dc);
 
 #endif /* LIBRETRO_DC_H */
