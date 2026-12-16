@@ -194,6 +194,10 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
    if (index < 0 || index >= dc->count)
       return false;
 
+   char old_file[RETRO_PATH_MAX] = {0};
+   if (dc->files[index])
+      strlcpy(old_file, dc->files[index], sizeof(old_file));
+
    /* "If ptr is a null pointer, no action occurs" */
    free(dc->files[index]);
    dc->files[index] = NULL;
@@ -207,10 +211,6 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
    {
       dc->replace = false;
 
-      /* Eject all floppy drives */
-      for (unsigned i = 0; i < 4; i++)
-         changed_prefs.floppyslots[i].df[0] = 0;
-
       char full_path_replace[RETRO_PATH_MAX] = {0};
       strlcpy(full_path_replace, (char*)filename, sizeof(full_path_replace));
 
@@ -220,6 +220,10 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
        || strendswith(full_path_replace, "hdz")
        || strendswith(full_path_replace, "lha"))
       {
+         /* New content, eject all floppy drives */
+         for (unsigned i = 0; i < MAX_FLOPPY_DRIVES; i++)
+            changed_prefs.floppyslots[i].df[0] = 0;
+
          dc_reset(dc);
          strlcpy(full_path, (char*)filename, sizeof(full_path));
          display_current_image(full_path, true);
@@ -293,6 +297,10 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
          switch (zip_mode)
          {
             case 0: /* Extracted path */
+               /* New content, eject all floppy drives */
+               for (unsigned i = 0; i < MAX_FLOPPY_DRIVES; i++)
+                  changed_prefs.floppyslots[i].df[0] = 0;
+
                dc_reset(dc);
                strlcpy(full_path, (char*)filename, sizeof(full_path));
                display_current_image(full_path, true);
@@ -325,6 +333,10 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
       /* M3U replace */
       if (strendswith(full_path_replace, "m3u"))
       {
+         /* New list, eject all floppy drives */
+         for (unsigned i = 0; i < MAX_FLOPPY_DRIVES; i++)
+            changed_prefs.floppyslots[i].df[0] = 0;
+
          /* Parse the M3U file */
          dc_parse_m3u(dc, full_path_replace, retro_save_directory);
 
@@ -373,6 +385,12 @@ bool dc_replace_file(dc_storage* dc, int index, const char* filename)
       /* Single append */
       else
       {
+         /* Eject only the drives holding the replaced image */
+         if (old_file[0])
+            for (unsigned i = 0; i < MAX_FLOPPY_DRIVES; i++)
+               if (!strcmp(changed_prefs.floppyslots[i].df, old_file))
+                  changed_prefs.floppyslots[i].df[0] = 0;
+
          char image_label[RETRO_PATH_MAX];
          image_label[0] = '\0';
          fill_pathname(image_label, path_basename(full_path_replace), "", sizeof(image_label));
